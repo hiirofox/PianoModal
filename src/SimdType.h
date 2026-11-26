@@ -179,6 +179,13 @@ namespace SimdHelper
 	simd_t<Sample, Size>  floor(simd_t<Sample, Size>  x) { return x.BatchFunc([](auto x) {return std::floor(x); }); }
 	template <typename Sample, size_t Size>
 	simd_t<Sample, Size>  abs(simd_t<Sample, Size>  x) { return x.BatchFunc([](auto x) {return std::abs(x); }); }
+	template <typename Sample, size_t Size>
+	simd_t<Sample, Size>  copysign(simd_t<Sample, Size>  x, simd_t<Sample, Size>  s)
+	{
+		simd_t<Sample, Size> y = x;
+		for (int i = 0; i < Size; ++i) y.dat[i] = std::copysign(y.dat[i], s.dat[i]);
+		return y;
+	}
 
 	template <typename T, typename I>
 	constexpr decltype(auto) ArrayIndex(T* array, const I& index)

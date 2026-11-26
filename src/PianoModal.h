@@ -70,7 +70,7 @@ namespace PianoModal
 	class NLCells2
 	{
 	public:
-		constexpr static int NumCells = 1;
+		constexpr static int NumCells = 2;
 		constexpr static int NumParams = NumCells * (LatticeIIR<Sample, NumLatticeLayers>::NumParams + 8);
 	private:
 		LatticeIIR<Sample, NumLatticeLayers> iirs[NumCells];
@@ -79,11 +79,11 @@ namespace PianoModal
 		Sample b1[NumCells], b2[NumCells], b3[NumCells];
 		Sample Nonlinear(Sample x, int i)
 		{
-			Sample absx = fabs(x);
+			Sample absx = abs(x);
 			Sample x2 = absx * absx;
 			Sample x3 = x2 * absx;
 			Sample num = b1[i] * absx + b2[i] * x2 + b3[i] * x3;
-			Sample den = fabs(a1[i] * absx + a2[i] * x2 + a3[i] * x3) + 1.;
+			Sample den = abs(a1[i] * absx + a2[i] * x2 + a3[i] * x3) + 1.;
 			return copysign(num / den, x);
 		}
 	public:
@@ -223,7 +223,7 @@ namespace PianoModal
 	private:
 		constexpr static int NumLayers = 6;
 		constexpr static int NumParams = LatticeIIR<float, NumLayers>::NumParams;
-		LatticeIIR<double, 4> tmpreso;
+		LatticeIIR<double, NumLayers> tmpreso;
 		using BatchSample = SimdHelper::simd_t<double, NumParams + 1>;
 		LatticeIIR<BatchSample, NumLayers> reso;
 		double params[NumParams];
@@ -240,7 +240,7 @@ namespace PianoModal
 			Adam<double> opt{ .001 };
 			tmpreso.InitParams(params);//初始化参数
 
-			const double eps = 1e-7;
+			const double eps = 1e-8;
 			double lossStart, lossEnd;
 			for (int iter = 0; iter < 5000; ++iter)
 			{
@@ -248,8 +248,10 @@ namespace PianoModal
 				{
 					batchParams[j].dat[NumParams] = params[j];
 					for (int k = 0; k < NumParams; ++k)
-						//batchParams[j].dat[k] = params[j] + randf() * eps;
-						batchParams[j].dat[k] = params[j] + (k == j ? eps : 0.);
+					{
+						if (0) batchParams[j].dat[k] = params[j] + randf() * eps;
+						else batchParams[j].dat[k] = params[j] + (k == j ? eps : 0.);
+					}
 				}
 				reso.Reset();
 				reso.VecToParams(batchParams);
@@ -263,8 +265,20 @@ namespace PianoModal
 				}
 				mse /= (double)magwave.size();
 
-				for (int j = 0; j < NumParams; ++j)
-					grads[j] = (mse.dat[j] - mse.dat[NumParams]) / eps;
+				if (0)
+				{
+					for (int j = 0; j < NumParams; ++j) grads[j] = 0.;
+					for (int k = 0; k < NumParams; ++k)
+						for (int j = 0; j < NumParams; ++j)
+							grads[j] += (mse.dat[k] - mse.dat[NumParams]) * (batchParams[j].dat[k] - params[j]) / (eps * eps);
+				}
+				else
+				{
+					for (int j = 0; j < NumParams; ++j)
+						grads[j] = (mse.dat[j] - mse.dat[NumParams]) / eps;
+				}
+
+
 
 				if (iter == 10)
 					lossStart = mse.dat[NumParams];
