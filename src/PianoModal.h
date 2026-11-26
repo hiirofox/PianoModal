@@ -3,6 +3,8 @@
 #include <vector>
 #include <cmath>
 #include "utils.h"
+#include "SimdType.h"
+
 
 namespace PianoModal
 {
@@ -63,6 +65,218 @@ namespace PianoModal
 			return sum;
 		}
 	};
+
+	template <typename Sample, int NumLatticeLayers>
+	class NLCells2
+	{
+	public:
+		constexpr static int NumCells = 1;
+		constexpr static int NumParams = NumCells * (LatticeIIR<Sample, NumLatticeLayers>::NumParams + 8);
+	private:
+		LatticeIIR<Sample, NumLatticeLayers> iirs[NumCells];
+		Sample gnlout[NumCells], gdry[NumCells];
+		Sample a1[NumCells], a2[NumCells], a3[NumCells];
+		Sample b1[NumCells], b2[NumCells], b3[NumCells];
+		Sample Nonlinear(Sample x, int i)
+		{
+			Sample absx = fabs(x);
+			Sample x2 = absx * absx;
+			Sample x3 = x2 * absx;
+			Sample num = b1[i] * absx + b2[i] * x2 + b3[i] * x3;
+			Sample den = fabs(a1[i] * absx + a2[i] * x2 + a3[i] * x3) + 1.;
+			return copysign(num / den, x);
+		}
+	public:
+		void InitParams(Sample* out) //直通
+		{
+			for (int i = 0; i < NumCells; ++i)
+			{
+				iirs[i].InitParams(out);
+				gnlout[i] = 1.;
+				gdry[i] = 0.;
+				a1[i] = 0.;
+				a2[i] = 0.;
+				a3[i] = 0.;
+				b1[i] = 1.;
+				b2[i] = 0.;
+				b3[i] = 0.;
+			}
+			if (out) ParamsToVec(out);
+		}
+		void VecToParams(Sample* in)
+		{
+			int pos = 0;
+			for (int i = 0; i < NumCells; ++i)
+			{
+				iirs[i].VecToParams(in + pos);
+				pos += LatticeIIR<Sample, NumLatticeLayers>::NumParams;
+				gnlout[i] = in[pos++];
+				gdry[i] = in[pos++];
+				a1[i] = in[pos++];
+				a2[i] = in[pos++];
+				a3[i] = in[pos++];
+				b1[i] = in[pos++];
+				b2[i] = in[pos++];
+				b3[i] = in[pos++];
+			}
+		}
+		void ParamsToVec(Sample* out)
+		{
+			int pos = 0;
+			for (int i = 0; i < NumCells; ++i)
+			{
+				iirs[i].ParamsToVec(out + pos);
+				pos += LatticeIIR<Sample, NumLatticeLayers>::NumParams;
+				out[pos++] = gnlout[i];
+				out[pos++] = gdry[i];
+				out[pos++] = a1[i];
+				out[pos++] = a2[i];
+				out[pos++] = a3[i];
+				out[pos++] = b1[i];
+				out[pos++] = b2[i];
+				out[pos++] = b3[i];
+			}
+		}
+		void Reset()
+		{
+			for (int i = 0; i < NumCells; ++i)
+				iirs[i].Reset();
+		}
+		inline Sample ProcessSample(Sample x)
+		{
+			for (int i = 0; i < NumCells; ++i)
+				x = Nonlinear(iirs[i].ProcessSample(x), i) * gnlout[i] + x * gdry[i];
+			return x;
+		}
+	};
+
+	template<typename Sample>
+	class Adam
+	{
+		std::vector<Sample> m_, v_, bp;
+		int steps_ = 0;
+
+		Sample lr_;
+		Sample b1_, b2_;
+		Sample eps_ = Sample(1e-8);
+
+	public:
+		Adam(Sample lr = Sample(.001)) : lr_(lr), b1_(.99), b2_(.9999) {}
+
+		void Reset(int n)
+		{
+			m_.clear();
+			v_.clear();
+			bp.clear();
+			steps_ = 0;
+		}
+		float lastloss = 9999999, bestloss = 9999999.;
+		int failiter = 0;
+		Sample Update(Sample* params, Sample* grads, int numParams, Sample loss)
+		{
+			if ((int)m_.size() != numParams)
+			{
+				m_.resize(numParams, 0.);
+				v_.resize(numParams, 0.);
+				bp.resize(numParams, 0.);
+			}
+			++steps_;
+
+			if (loss < lastloss)lr_ *= 1.01;
+			else lr_ *= 0.9, failiter++;
+			lastloss = loss;
+
+			if (loss < bestloss)//最好参数
+			{
+				bestloss = loss;
+				for (int i = 0; i < numParams; ++i)
+					bp[i] = params[i];
+				failiter = 0;
+			}
+			if (failiter > 20)//fallback机制，当一直失败20次时进行
+			{
+				for (int i = 0; i < numParams; ++i)
+					params[i] = bp[i];
+				lr_ *= 0.1;
+			}
+
+			const Sample c1 = Sample(1) - Sample(std::pow(double(b1_), steps_));
+			const Sample c2 = Sample(1) - Sample(std::pow(double(b2_), steps_));
+			const Sample oneMinusB1 = Sample(1) - b1_;
+			const Sample oneMinusB2 = Sample(1) - b2_;
+			for (int i = 0; i < numParams; ++i)
+			{
+				const Sample g = grads[i];
+				m_[i] = b1_ * m_[i] + oneMinusB1 * g;
+				v_[i] = b2_ * v_[i] + oneMinusB2 * g * g;
+				const Sample mhat = m_[i] / c1;
+				const Sample vhat = v_[i] / c2;
+				params[i] -= lr_ * mhat / (Sample(std::sqrt(double(vhat))) + eps_);
+			}
+
+
+			return loss;
+		}
+	};
+	class TrainResonantor
+	{
+	private:
+		constexpr static int NumLayers = 6;
+		constexpr static int NumParams = LatticeIIR<float, NumLayers>::NumParams;
+		LatticeIIR<double, 4> tmpreso;
+		using BatchSample = SimdHelper::simd_t<double, NumParams + 1>;
+		LatticeIIR<BatchSample, NumLayers> reso;
+		double params[NumParams];
+		double grads[NumParams];
+		BatchSample batchParams[NumParams];
+
+	public:
+		double randf()
+		{
+			return ((float)rand() / RAND_MAX) * ((float)rand() / RAND_MAX) * (rand() % 2 ? 1 : -1);
+		}
+		void Train(std::vector<float>& magwave)
+		{
+			Adam<double> opt{ .001 };
+			tmpreso.InitParams(params);//初始化参数
+
+			const double eps = 1e-7;
+			double lossStart, lossEnd;
+			for (int iter = 0; iter < 5000; ++iter)
+			{
+				for (int j = 0; j < NumParams; ++j)
+				{
+					batchParams[j].dat[NumParams] = params[j];
+					for (int k = 0; k < NumParams; ++k)
+						//batchParams[j].dat[k] = params[j] + randf() * eps;
+						batchParams[j].dat[k] = params[j] + (k == j ? eps : 0.);
+				}
+				reso.Reset();
+				reso.VecToParams(batchParams);
+				BatchSample y = reso.ProcessSample(1.0);//impulse reject
+				BatchSample mse = 0.0;
+				for (int i = 0; i < magwave.size(); ++i)
+				{
+					double target = magwave[i];
+					mse += (y - target) * (y - target);
+					y = reso.ProcessSample(0.0);
+				}
+				mse /= (double)magwave.size();
+
+				for (int j = 0; j < NumParams; ++j)
+					grads[j] = (mse.dat[j] - mse.dat[NumParams]) / eps;
+
+				if (iter == 10)
+					lossStart = mse.dat[NumParams];
+				lossEnd = mse.dat[NumParams];
+
+				opt.Update(params, grads, NumParams, mse.dat[NumParams]);
+				//printf("iter:%d loss:%.5f\n", iter, mse.dat[NumParams]);
+			}
+			printf("loss: %.5f -> %.5f\n", lossStart, lossEnd);
+		}
+	};
+
 	class ModalData
 	{
 	public:
@@ -85,6 +299,8 @@ namespace PianoModal
 		int numWindows = 0;
 
 		inline float princarg(float x) { return std::fmodf(x + M_PI, 2. * M_PI) - M_PI; }
+
+		TrainResonantor trainResonantor;
 	public:
 		void Analyze(float* target, int numSamples, int note, float sampleRate)
 		{
@@ -171,6 +387,7 @@ namespace PianoModal
 				lastfreq = bucketFreq[maxidx];
 				start = maxidx;
 			}
+			Train();
 		}
 		void Train()
 		{
@@ -180,7 +397,27 @@ namespace PianoModal
 				magwave.clear();
 				int modalbin = modalBins[i];
 				for (int j = 0; j < numWindows; ++j)
-					magwave.push_back(mags[j][modalbin]);
+				{
+					float v = mags[j][modalbin - 1] + mags[j][modalbin + 0] + mags[j][modalbin + 1];
+					magwave.push_back(v / 3.);
+				}
+				float minv = 999999999., maxv = -9999999999.;
+				float avgv = 0.;
+				for (int j = 0; j < numWindows; ++j)
+				{
+					float v = std::log(magwave[j] + 1e-8);
+					magwave[j] = v;
+					avgv += v;
+					if (v > maxv) maxv = v;
+					if (v < minv)minv = v;
+				}
+				avgv /= numWindows;
+				for (int j = 0; j < numWindows; ++j)
+				{
+					magwave[j] = (magwave[j] - avgv) / (maxv - minv);
+				}
+
+				trainResonantor.Train(magwave);
 			}
 		}
 	};
